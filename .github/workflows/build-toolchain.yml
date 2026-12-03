@@ -1,0 +1,86 @@
+name: Build Foundry Toolchain
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  toolchain:
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Check passphrase secret
+        env:
+          PASS: ${{ secrets.TOOLCHAIN_PASSPHRASE }}
+        run: |
+          if [ "${#PASS}" -lt 20 ] || [[ "$PASS" == *$'\n'* || "$PASS" == *$'\r'* ]]; then
+            echo "::error::TOOLCHAIN_PASSPHRASE must be set, at least 20 characters, on a single line"
+            exit 1
+          fi
+
+      # The script is not on the fork's main branch, so take it from upstream's release tag.
+      - name: Check out Henge v0.4.0
+        uses: actions/checkout@v4
+        with:
+          repository: Tomba247/Henge
+          ref: 96639610ab089b3c44b7b34bf8653fd73845e205 # v0.4.0
+          persist-credentials: false
+
+      # macos-15 defaults to Xcode 16.4. Prefer 26.3, else the newest 26.x on the image.
+      - name: Select Xcode
+        run: |
+          X=/Applications/Xcode_26.3.app
+          if [ ! -d "$X" ]; then
+            X=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | grep -vi beta | sort -V | tail -n 1 || true)
+            if [ -z "$X" ]; then
+              echo "::error::No Xcode 26.x on this runner"
+              ls -d /Applications/Xcode*.app || true
+              exit 1
+            fi
+            echo "::warning::Xcode 26.3 not found, using $X"
+          fi
+          sudo xcode-select -s "$X"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Install Homebrew tools
+        run: |
+          for f in python cmake ninja; do
+            brew list --formula "$f" >/dev/null 2>&1 || brew install "$f"
+          done
+
+      - name: Build the toolchain
+        run: BREW=/opt/homebrew zsh tools/phone-kit/make_toolchain.sh "$HOME/Desktop/Toolchain"
+
+      - name: Add the build environment files
+        run: |
+          cp tools/foundry/build-env.sh "$HOME/Desktop/Toolchain/henge-build-env.sh"
+          cp docs/BUILD-NOTES.md "$HOME/Desktop/Toolchain/HENGE-BUILD-NOTES.md"
+
+      - name: Check the result
+        run: |
+          T="$HOME/Desktop/Toolchain"
+          for f in bin/clang bin/swift-frontend bin/python3 bin/cmake bin/ninja bin/sh sdk/iPhoneOS.sdk/usr/include/stdio.h; do
+            test -e "$T/$f" || { echo "::error::missing $f"; exit 1; }
+          done
+
+      # Encrypted because it contains Apple's tools and this repo is public.
+      - name: Package and encrypt
+        env:
+          PASS: ${{ secrets.TOOLCHAIN_PASSPHRASE }}
+        run: |
+          set -o pipefail
+          tar -czf - -C "$HOME/Desktop" Toolchain |
+            /usr/bin/openssl enc -aes-256-cbc -salt -md sha256 -pbkdf2 -iter 200000 -pass env:PASS -out foundry-toolchain.tar.gz.enc
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: foundry-toolchain
+          path: foundry-toolchain.tar.gz.enc
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
